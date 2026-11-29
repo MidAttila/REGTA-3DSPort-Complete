@@ -1,0 +1,173 @@
+
+name: Build GTA Vice City for New 3DS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-vice-city:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout REGTA repository
+        uses: actions/checkout@v4
+
+      - name: Configure SDK paths
+        run: |
+          echo "REGTA_SDK=$HOME/devkitpro-r55" >> "$GITHUB_ENV"
+          echo "REGTA_SDK_SRC=$HOME/regta-sdk-source" >> "$GITHUB_ENV"
+          echo "DEVKITPRO=$HOME/devkitpro-r55" >> "$GITHUB_ENV"
+          echo "DEVKITARM=$HOME/devkitpro-r55/devkitARM" >> "$GITHUB_ENV"
+          echo "$HOME/devkitpro-r55/devkitARM/bin" >> "$GITHUB_PATH"
+          echo "$HOME/devkitpro-r55/tools/bin" >> "$GITHUB_PATH"
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git curl ca-certificates \
+            autoconf automake libtool bison flex texinfo \
+            pkg-config libgmp-dev libmpfr-dev libmpc-dev \
+            zlib1g-dev libncurses-dev libreadline-dev \
+            libexpat1-dev xz-utils bzip2 rsync \
+            python3 ffmpeg
+
+      - name: Download devkitARM r55 sources
+        run: |
+          mkdir -p "$REGTA_SDK"
+          mkdir -p "$REGTA_SDK_SRC/archives"
+
+          cd "$REGTA_SDK_SRC"
+
+          git clone https://github.com/devkitPro/buildscripts.git
+
+          git -C buildscripts checkout \
+            ef789eddb72421c1b3774767c02ee519cb38fc9e
+
+          cd archives
+
+          curl -fL --retry 3 -O \
+            https://ftp.gnu.org/gnu/gcc/gcc-10.2.0/gcc-10.2.0.tar.xz
+
+          curl -fL --retry 3 -O \
+            https://ftp.gnu.org/gnu/binutils/binutils-2.34.tar.xz
+
+          curl -fL --retry 3 -O \
+            https://sourceware.org/pub/newlib/newlib-3.3.0.tar.gz
+
+          xz -t gcc-10.2.0.tar.xz
+          xz -t binutils-2.34.tar.xz
+          gzip -t newlib-3.3.0.tar.gz
+
+      - name: Build devkitARM r55
+        run: |
+          cd "$REGTA_SDK_SRC/buildscripts"
+
+          cat > config.sh <<EOF
+          BUILD_DKPRO_PACKAGE=1
+          BUILD_DKPRO_INSTALLDIR="$REGTA_SDK"
+          BUILD_DKPRO_SRCDIR="$REGTA_SDK_SRC/archives"
+          BUILD_DKPRO_SKIP_CRTLS=1
+          BUILD_DKPRO_AUTOMATED=1
+          export MAKEFLAGS="-j2"
+          EOF
+
+          bash ./build-devkit.sh
+
+      - name: Install historical devkitARM rules
+        run: |
+          cd "$REGTA_SDK_SRC"
+
+          git clone --branch v1.2.0 --depth 1 \
+            https://github.com/devkitPro/devkitarm-rules.git
+
+          make -C devkitarm-rules install \
+            DESTDIR="$REGTA_SDK_SRC/rules-stage"
+
+          cp -a \
+            "$REGTA_SDK_SRC/rules-stage/opt/devkitpro/devkitARM/." \
+            "$DEVKITARM/"
+
+      - name: Install ARM startup objects
+        run: |
+          cd "$REGTA_SDK_SRC"
+
+          git clone --branch v1.0.0 --depth 1 \
+            https://github.com/devkitPro/devkitarm-crtls.git
+
+          make -C devkitarm-crtls -j2
+
+          make -C devkitarm-crtls install \
+            DESTDIR="$REGTA_SDK_SRC/crtls-stage"
+
+          cp -a \
+            "$REGTA_SDK_SRC/crtls-stage/opt/devkitpro/devkitARM/." \
+            "$DEVKITARM/"
+
+      - name: Build 3DS host tools
+        run: |
+          cd "$REGTA_SDK_SRC"
+
+          for tool in general-tools 3dstools picasso; do
+            git clone "https://github.com/devkitPro/$tool.git"
+
+            (
+              cd "$tool"
+              ./autogen.sh
+              ./configure --prefix="$DEVKITPRO/tools"
+              make -j2
+              make install
+            )
+          done
+
+      - name: Verify compiler and tools
+        run: |
+          arm-none-eabi-gcc --version
+
+          test "$(arm-none-eabi-gcc -dumpfullversion)" = "10.2.0"
+
+          test -f "$DEVKITARM/3ds_rules"
+
+          test -f \
+            "$DEVKITARM/arm-none-eabi/lib/armv6k/fpu/3dsx_crt0.o"
+
+          for tool in bin2s picasso 3dsxtool smdhtool; do
+            command -v "$tool"
+          done
+
+      - name: Verify REGTA repository
+        run: |
+          bash ./scripts/verify-layout.sh
+
+      - name: Compile GTA Vice City
+        run: |
+          bash ./scripts/build.sh revc
+
+      - name: Prepare downloadable executable
+        run: |
+          mkdir -p output/3ds
+
+          test -s miami/build/miami.3dsx
+
+          bash ./scripts/install-3dsx.sh revc \
+            "$GITHUB_WORKSPACE/output/3ds"
+
+          test -s output/3ds/revc.3dsx
+
+          ls -lh output/3ds/
+
+      - name: Upload Vice City build
+        uses: actions/upload-artifact@v4
+        with:
+          name: GTA-Vice-City-New-3DS
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
